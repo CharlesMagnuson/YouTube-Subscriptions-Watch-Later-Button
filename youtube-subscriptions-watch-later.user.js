@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Subscriptions Watch Later Button
 // @namespace    https://github.com/CharlesMagnuson/YouTube-Subscriptions-Watch-Later-Button
-// @version      1.0
+// @version      1.1
 // @description  Adds a Watch Later button to videos on the YouTube subscriptions feed
 // @author       CharlesMagnuson
 // @match        https://www.youtube.com/*
@@ -14,7 +14,7 @@
 /*
 ╔══════════════════════════════════════════════════════════════════════════════╗
 ║                    YOUTUBE SUBSCRIPTIONS WATCH LATER                         ║
-║                              Version 1.0                                     ║
+║                              Version 1.1                                     ║
 ╠══════════════════════════════════════════════════════════════════════════════╣
 ║  PURPOSE:                                                                    ║
 ║  Adds a "Watch Later" button overlay to video thumbnails on the YouTube      ║
@@ -24,8 +24,10 @@
 ║  HOW IT WORKS:                                                               ║
 ║  1. Monitors for video elements appearing on the subscriptions feed          ║
 ║  2. Injects a Watch Later button on each thumbnail (top-left corner)         ║
-║  3. Uses YouTube's internal API to add/remove videos from Watch Later        ║
-║  4. Authenticates using your existing YouTube session (SAPISIDHASH)          ║
+║  3. Mirrors the button into YouTube's hover-preview overlay                  ║
+║     (ytd-video-preview) so it stays visible while the preview plays          ║
+║  4. Uses YouTube's internal API to add/remove videos from Watch Later        ║
+║  5. Authenticates using your existing YouTube session (SAPISIDHASH)          ║
 ║                                                                              ║
 ║  BUTTON STATES:                                                              ║
 ║  - Clock icon (hollow): Video is NOT in Watch Later                          ║
@@ -49,6 +51,13 @@
     const SVG_PATH_CLOCK = "M14.97,16.95L10,13.87V7h2v5.76l4.03,2.49L14.97,16.95z M12,3c-4.96,0-9,4.04-9,9s4.04,9,9,9s9-4.04,9-9S16.96,3,12,3 M12,2c5.52,0,10,4.48,10,10s-4.48,10-10,10S2,17.52,2,12S6.48,2,12,2L12,2z";
     const SVG_PATH_CHECKMARK = "M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z";
 
+    const COLOR_DEFAULT = 'rgba(0, 0, 0, 0.7)';
+    const COLOR_IN_WATCH_LATER = 'rgba(0, 100, 0, 0.8)';
+    const COLOR_ERROR = 'rgba(180, 0, 0, 0.8)';
+
+    const TITLE_ADD = 'Add to Watch Later';
+    const TITLE_REMOVE = 'In Watch Later (click to remove)';
+
     // =========================================================================
     // SECTION 2: CSS STYLES
     // =========================================================================
@@ -62,9 +71,15 @@
                 opacity: 0.75 !important;
                 transition: opacity 0.15s ease, background-color 0.15s ease !important;
             }
-            
+
             .yt-wl-custom-button:hover {
                 opacity: 1 !important;
+            }
+
+            /* Button mirrored into the hover-preview overlay. Hidden until it is
+               bound to a video, so it never shows as an orphan. */
+            .yt-wl-custom-button[data-yt-wl-preview]:not([data-video-id]) {
+                display: none !important;
             }
         `;
 
@@ -199,24 +214,132 @@
     // SECTION 5: VIDEO ID EXTRACTION
     // =========================================================================
 
+    function videoIdFromHref(href) {
+        if (!href) return null;
+        const match = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+        return match ? match[1] : null;
+    }
+
     function extractVideoId(videoElement) {
         const videoLink = videoElement.querySelector('a[href*="/watch?v="]');
-        if (videoLink) {
-            const href = videoLink.getAttribute('href');
-            const match = href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-            if (match) return match[1];
-        }
-        return null;
+        return videoLink ? videoIdFromHref(videoLink.getAttribute('href')) : null;
     }
 
     // =========================================================================
-    // SECTION 6: BUTTON CREATION
+    // SECTION 6: SHARED WATCH LATER STATE
+    // =========================================================================
+    //
+    // A video can have more than one button at a time: the one on its thumbnail
+    // and the one mirrored into the hover-preview overlay. All buttons for a
+    // video share one state so a click on either keeps both in sync.
+
+    const watchLaterState = new Map();     // videoId -> boolean
+    const pendingStateLoads = new Map();   // videoId -> Promise<boolean>
+    const buttonsByVideo = new Map();      // videoId -> Set<HTMLElement>
+
+    function buttonsFor(videoId) {
+        let set = buttonsByVideo.get(videoId);
+        if (!set) {
+            set = new Set();
+            buttonsByVideo.set(videoId, set);
+        }
+        return set;
+    }
+
+    function paintButton(button, isInWL) {
+        button.setAttribute('data-in-watch-later', isInWL.toString());
+        button._ytWlPath.setAttribute('d', isInWL ? SVG_PATH_CHECKMARK : SVG_PATH_CLOCK);
+        button.title = isInWL ? TITLE_REMOVE : TITLE_ADD;
+        button.style.backgroundColor = isInWL ? COLOR_IN_WATCH_LATER : COLOR_DEFAULT;
+    }
+
+    function setVideoState(videoId, isInWL) {
+        watchLaterState.set(videoId, isInWL);
+        for (const button of buttonsFor(videoId)) {
+            paintButton(button, isInWL);
+        }
+    }
+
+    /**
+     * Loads the Watch Later status for a video once, then fans it out to every
+     * button bound to that video.
+     */
+    function ensureStateLoaded(videoId) {
+        if (watchLaterState.has(videoId)) {
+            return Promise.resolve(watchLaterState.get(videoId));
+        }
+        if (pendingStateLoads.has(videoId)) {
+            return pendingStateLoads.get(videoId);
+        }
+        const promise = isVideoInWatchLater(videoId).then(isInWL => {
+            pendingStateLoads.delete(videoId);
+            setVideoState(videoId, isInWL);
+            return isInWL;
+        });
+        pendingStateLoads.set(videoId, promise);
+        return promise;
+    }
+
+    /**
+     * Binds a button to a video. A button may be rebound (the preview button is
+     * reused as YouTube swaps which video the overlay shows).
+     */
+    function bindButton(button, videoId) {
+        const previous = button.getAttribute('data-video-id');
+        if (previous === videoId) return;
+
+        if (previous) buttonsFor(previous).delete(button);
+
+        if (!videoId) {
+            button.removeAttribute('data-video-id');
+            button.setAttribute('data-in-watch-later', 'unknown');
+            return;
+        }
+
+        button.setAttribute('data-video-id', videoId);
+        buttonsFor(videoId).add(button);
+
+        if (watchLaterState.has(videoId)) {
+            paintButton(button, watchLaterState.get(videoId));
+        } else {
+            button.setAttribute('data-in-watch-later', 'unknown');
+            paintButton(button, false);
+            ensureStateLoaded(videoId);
+        }
+    }
+
+    async function handleToggle(videoId) {
+        const wasInWL = watchLaterState.get(videoId) === true;
+        const newState = !wasInWL;
+
+        // OPTIMISTIC UPDATE: change every button for this video immediately
+        setVideoState(videoId, newState);
+
+        const success = await toggleWatchLater(videoId, wasInWL);
+
+        // Only revert if the API call failed
+        if (!success) {
+            setVideoState(videoId, wasInWL);
+
+            // Flash red to indicate error
+            for (const button of buttonsFor(videoId)) {
+                button.style.backgroundColor = COLOR_ERROR;
+            }
+            setTimeout(() => {
+                for (const button of buttonsFor(videoId)) {
+                    button.style.backgroundColor = wasInWL ? COLOR_IN_WATCH_LATER : COLOR_DEFAULT;
+                }
+            }, 1500);
+        }
+    }
+
+    // =========================================================================
+    // SECTION 7: BUTTON CREATION
     // =========================================================================
 
     function createWatchLaterButton(videoId) {
         const container = document.createElement('div');
         container.className = 'yt-wl-custom-button';
-        container.setAttribute('data-video-id', videoId);
         container.setAttribute('data-in-watch-later', 'unknown');
 
         container.style.cssText = `
@@ -225,7 +348,7 @@
             left: 8px;
             width: 36px;
             height: 36px;
-            background-color: rgba(0, 0, 0, 0.7);
+            background-color: ${COLOR_DEFAULT};
             border-radius: 4px;
             cursor: pointer;
             display: flex;
@@ -247,8 +370,9 @@
         path.setAttribute('d', SVG_PATH_CLOCK);
         svg.appendChild(path);
         container.appendChild(svg);
+        container._ytWlPath = path;
 
-        container.title = 'Add to Watch Later';
+        container.title = TITLE_ADD;
 
         // Prevent mousedown from triggering thumbnail highlight
         container.addEventListener('mousedown', (e) => {
@@ -257,59 +381,35 @@
             e.stopImmediatePropagation();
         }, true);
 
-        // Click handler with optimistic UI update
-        container.addEventListener('click', async (e) => {
-            // Stop ALL event propagation to prevent thumbnail highlight
+        // Click handler. The button reads its video id at click time because the
+        // preview button is rebound as the overlay changes videos.
+        container.addEventListener('click', (e) => {
+            // Stop ALL event propagation to prevent thumbnail highlight / navigation
             e.preventDefault();
             e.stopPropagation();
             e.stopImmediatePropagation();
 
-            const wasInWL = container.getAttribute('data-in-watch-later') === 'true';
-            const newState = !wasInWL;
-
-            // OPTIMISTIC UPDATE: Change button immediately before API call
-            container.setAttribute('data-in-watch-later', newState.toString());
-            path.setAttribute('d', newState ? SVG_PATH_CHECKMARK : SVG_PATH_CLOCK);
-            container.title = newState ? 'In Watch Later (click to remove)' : 'Add to Watch Later';
-            container.style.backgroundColor = newState ? 'rgba(0, 100, 0, 0.8)' : 'rgba(0, 0, 0, 0.7)';
-
-            // Make API call in background
-            const success = await toggleWatchLater(videoId, wasInWL);
-
-            // Only revert if the API call failed
-            if (!success) {
-                container.setAttribute('data-in-watch-later', wasInWL.toString());
-                path.setAttribute('d', wasInWL ? SVG_PATH_CHECKMARK : SVG_PATH_CLOCK);
-                container.title = wasInWL ? 'In Watch Later (click to remove)' : 'Add to Watch Later';
-                container.style.backgroundColor = wasInWL ? 'rgba(0, 100, 0, 0.8)' : 'rgba(0, 0, 0, 0.7)';
-                
-                // Flash red to indicate error
-                container.style.backgroundColor = 'rgba(180, 0, 0, 0.8)';
-                setTimeout(() => {
-                    container.style.backgroundColor = wasInWL ? 'rgba(0, 100, 0, 0.8)' : 'rgba(0, 0, 0, 0.7)';
-                }, 1500);
-            }
+            const currentVideoId = container.getAttribute('data-video-id');
+            if (currentVideoId) handleToggle(currentVideoId);
         }, true);  // Use capture phase to intercept event early
 
-        // Check initial Watch Later status
-        setTimeout(async () => {
-            const isInWL = await isVideoInWatchLater(videoId);
-            container.setAttribute('data-in-watch-later', isInWL.toString());
-            path.setAttribute('d', isInWL ? SVG_PATH_CHECKMARK : SVG_PATH_CLOCK);
-            container.title = isInWL ? 'In Watch Later (click to remove)' : 'Add to Watch Later';
-            if (isInWL) {
-                container.style.backgroundColor = 'rgba(0, 100, 0, 0.8)';
-            }
-        }, 100);
+        if (videoId) bindButton(container, videoId);
 
         return container;
     }
 
     // =========================================================================
-    // SECTION 7: VIDEO PROCESSING
+    // SECTION 8: VIDEO PROCESSING
     // =========================================================================
 
     const processedElements = new Set();
+
+    function ensurePositioned(container) {
+        const style = window.getComputedStyle(container);
+        if (style.position === 'static') {
+            container.style.position = 'relative';
+        }
+    }
 
     function processVideoElement(videoElement) {
         if (videoElement.hasAttribute('data-yt-wl-processed')) return;
@@ -327,12 +427,7 @@
         videoElement.setAttribute('data-yt-wl-processed', 'true');
         processedElements.add(videoElement);
 
-        // Ensure container has relative positioning
-        const style = window.getComputedStyle(container);
-        if (style.position === 'static') {
-            container.style.position = 'relative';
-        }
-
+        ensurePositioned(container);
         container.appendChild(createWatchLaterButton(videoId));
     }
 
@@ -342,10 +437,100 @@
         document.querySelectorAll('ytd-rich-item-renderer').forEach(element => {
             processVideoElement(element);
         });
+
+        attachPreviewMirror();
     }
 
     // =========================================================================
-    // SECTION 8: PAGE OBSERVATION
+    // SECTION 9: HOVER-PREVIEW MIRROR
+    // =========================================================================
+    //
+    // When you hover a thumbnail, YouTube does not play the video inside the
+    // thumbnail. It positions ONE shared <ytd-video-preview> element (living in
+    // #preview, outside the feed items) on top of the hovered thumbnail. That
+    // overlay paints above the thumbnail's button, so the button appears to
+    // vanish. The fix: keep a single button inside the preview element and keep
+    // it bound to whichever video the preview is currently showing.
+
+    let lastHoveredVideoId = null;
+    let previewElement = null;
+    let previewButton = null;
+    let previewSyncScheduled = false;
+
+    function trackHoveredVideo(e) {
+        const target = e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const item = target.closest('ytd-rich-item-renderer');
+        if (!item) return;
+        const videoId = extractVideoId(item);
+        if (videoId) lastHoveredVideoId = videoId;
+    }
+
+    function getPreviewVideoId(preview) {
+        // Preferred: the preview's own link to the video it is showing
+        const link = preview.querySelector('a[href*="watch?v="]');
+        const fromLink = link ? videoIdFromHref(link.getAttribute('href')) : null;
+        if (fromLink) return fromLink;
+
+        // Fallback: the feed item the mouse most recently entered
+        return lastHoveredVideoId;
+    }
+
+    function syncPreviewButton() {
+        previewSyncScheduled = false;
+        if (!previewElement || !previewElement.isConnected) {
+            previewElement = null;
+            return;
+        }
+
+        if (!previewButton || !previewButton.isConnected) {
+            previewButton = createWatchLaterButton(null);
+            previewButton.setAttribute('data-yt-wl-preview', 'true');
+            ensurePositioned(previewElement);
+            previewElement.appendChild(previewButton);
+        }
+
+        // The preview element persists across YouTube's in-page navigation.
+        // Only show our button in it on the subscriptions feed; elsewhere the
+        // preview already has YouTube's own Watch Later control.
+        const onSubscriptions = window.location.pathname === '/feed/subscriptions';
+        bindButton(previewButton, onSubscriptions ? getPreviewVideoId(previewElement) : null);
+    }
+
+    function schedulePreviewSync() {
+        if (previewSyncScheduled) return;
+        previewSyncScheduled = true;
+        // Coalesce bursts of mutations (YouTube rewrites the preview heavily)
+        setTimeout(syncPreviewButton, 0);
+    }
+
+    function attachPreviewMirror() {
+        const preview = document.querySelector('ytd-video-preview');
+        if (!preview || preview === previewElement) return;
+
+        previewElement = preview;
+        previewButton = null;
+
+        const observer = new MutationObserver((mutations) => {
+            for (const mutation of mutations) {
+                // Ignore changes we made to our own button
+                const target = mutation.target;
+                if (target && typeof target.closest === 'function' && target.closest('.yt-wl-custom-button')) continue;
+                schedulePreviewSync();
+                return;
+            }
+        });
+        observer.observe(preview, {
+            attributes: true,
+            childList: true,
+            subtree: true
+        });
+
+        schedulePreviewSync();
+    }
+
+    // =========================================================================
+    // SECTION 10: PAGE OBSERVATION
     // =========================================================================
 
     function setupObserver() {
@@ -357,7 +542,8 @@
                 for (const node of mutation.addedNodes) {
                     if (node.nodeType === Node.ELEMENT_NODE) {
                         if (node.tagName === 'YTD-RICH-ITEM-RENDERER' ||
-                            node.querySelector?.('ytd-rich-item-renderer')) {
+                            node.tagName === 'YTD-VIDEO-PREVIEW' ||
+                            node.querySelector?.('ytd-rich-item-renderer, ytd-video-preview')) {
                             shouldScan = true;
                             break;
                         }
@@ -376,6 +562,10 @@
             childList: true,
             subtree: true
         });
+
+        // Remember which feed item the mouse is over, as a fallback for
+        // identifying the video shown in the hover preview.
+        document.addEventListener('mouseover', trackHoveredVideo, true);
     }
 
     function setupNavigationListener() {
@@ -400,7 +590,7 @@
     }
 
     // =========================================================================
-    // SECTION 9: INITIALIZATION
+    // SECTION 11: INITIALIZATION
     // =========================================================================
 
     function init() {
