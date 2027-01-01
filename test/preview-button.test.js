@@ -66,6 +66,15 @@ const assert = (cond, msg) => { if (cond) console.log('  ok   -', msg); else { f
     const thumbButtons = doc.querySelectorAll('ytd-rich-item-renderer .yt-wl-custom-button');
     assert(thumbButtons.length === 2, 'one button per thumbnail');
 
+    // The button's high z-index must stay local to its thumbnail. Without an
+    // isolated stacking context it competes at page level and paints over
+    // YouTube's miniplayer (z-index 2030) and search dropdown (masthead, 2020).
+    console.log('Layering: button z-index is confined to its thumbnail');
+    thumbButtons.forEach((button, i) => {
+        const style = button.parentElement.getAttribute('style') || '';
+        assert(/isolation:\s*isolate/.test(style), `thumbnail ${i + 1} container is an isolated stacking context`);
+    });
+
     console.log('Hover: preview activates over video A');
     const itemA = doc.querySelectorAll('ytd-rich-item-renderer')[0];
     itemA.querySelector('img').dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
