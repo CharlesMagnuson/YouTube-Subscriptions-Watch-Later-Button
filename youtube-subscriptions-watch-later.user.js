@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Subscriptions Watch Later Button
 // @namespace    https://github.com/CharlesMagnuson/YouTube-Subscriptions-Watch-Later-Button
-// @version      1.1
+// @version      1.2
 // @description  Adds a Watch Later button to videos on the YouTube subscriptions feed
 // @author       CharlesMagnuson
 // @match        https://www.youtube.com/*
@@ -14,7 +14,7 @@
 /*
 ╔══════════════════════════════════════════════════════════════════════════════╗
 ║                    YOUTUBE SUBSCRIPTIONS WATCH LATER                         ║
-║                              Version 1.1                                     ║
+║                              Version 1.2                                     ║
 ╠══════════════════════════════════════════════════════════════════════════════╣
 ║  PURPOSE:                                                                    ║
 ║  Adds a "Watch Later" button overlay to video thumbnails on the YouTube      ║
@@ -428,6 +428,10 @@
         processedElements.add(videoElement);
 
         ensurePositioned(container);
+        // Confine the button's z-index to this thumbnail. Otherwise it competes
+        // at page level and paints over YouTube's miniplayer and the search
+        // dropdown, whose z-indexes (about 2000) are lower than the button's.
+        container.style.setProperty('isolation', 'isolate');
         container.appendChild(createWatchLaterButton(videoId));
     }
 
