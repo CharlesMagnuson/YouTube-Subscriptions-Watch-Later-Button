@@ -26,3 +26,7 @@ Adds a "Watch Later" button overlay to video thumbnails on the YouTube subscript
 - Only runs on youtube.com (verified by @match directive)
 - Uses your existing authenticated session - no credentials stored
 - All API calls go to official YouTube endpoints
+
+## RELATED:
+- [YouTube Watch Later Remove Button](https://github.com/CharlesMagnuson/YouTube-Watch-Later-Remove-Button): adds a one-click Remove button to every video on the Watch Later playlist
+- [YouTube Playback Speed Panel](https://github.com/CharlesMagnuson/YouTube-Playback-Speed-Panel): adds a playback speed panel beside the like button, with speed memory per video or per channel
